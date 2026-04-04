@@ -67,7 +67,7 @@ func helperStreamEncDec(key [32]byte, blockSize int, fn func([32]byte, []byte) (
 		}
 
 		n, err = r.Read(buffer)
-		if errors.Is(err, io.EOF) {
+		if errors.Is(err, io.EOF) || n == 0 {
 			done = true
 			if n == 0 {
 				break
