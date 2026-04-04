@@ -56,35 +56,31 @@ func DecryptStream(key [32]byte, blockSize int, w io.Writer, r io.Reader) (int64
 func helperStreamEncDec(key [32]byte, blockSize int, fn func([32]byte, []byte) ([]byte, error), w io.Writer, r io.Reader) (int64, error) {
 	buffer := make([]byte, blockSize)
 
-	var n int
-	var err error
 	var total int64
-	var done bool
 
 	for {
-		if done {
+		n, err := r.Read(buffer)
+		if n > 0 {
+			total += int64(n)
+
+			data, err := fn(key, buffer[:n])
+			if err != nil {
+				return total, err
+			}
+
+			if _, err := w.Write(data); err != nil {
+				return total, err
+			}
+		}
+
+		if errors.Is(err, io.EOF) {
 			break
 		}
-
-		n, err = r.Read(buffer)
-		if errors.Is(err, io.EOF) || n == 0 {
-			done = true
-			if n == 0 {
-				break
-			}
-		} else if err != nil {
-			return total, err
-		}
-
-		total += int64(n)
-
-		data, err := fn(key, buffer[:n])
 		if err != nil {
 			return total, err
 		}
-
-		if _, err := w.Write(data); err != nil {
-			return total, err
+		if n == 0 {
+			break
 		}
 	}
 
