@@ -19,7 +19,7 @@
 ## Installation
 
 ```bash
-go get ella.to/crypto@v0.0.3
+go get ella.to/crypto@v0.0.4
 ```
 
 ## Key Pairs
