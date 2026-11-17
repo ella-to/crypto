@@ -59,30 +59,28 @@ func helperStreamEncDec(key [32]byte, blockSize int, fn func([32]byte, []byte) (
 	var total int64
 
 	for {
-		n, err := r.Read(buffer)
+		// Blocks are sealed independently without a length prefix, so every
+		// block except the last must be exactly blockSize bytes. io.ReadFull
+		// keeps that framing intact for sources that return short reads.
+		n, err := io.ReadFull(r, buffer)
 		if n > 0 {
 			total += int64(n)
 
-			data, err := fn(key, buffer[:n])
-			if err != nil {
-				return total, err
+			data, ferr := fn(key, buffer[:n])
+			if ferr != nil {
+				return total, ferr
 			}
 
-			if _, err := w.Write(data); err != nil {
-				return total, err
+			if _, werr := w.Write(data); werr != nil {
+				return total, werr
 			}
 		}
 
-		if errors.Is(err, io.EOF) {
-			break
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return total, nil
 		}
 		if err != nil {
 			return total, err
 		}
-		if n == 0 {
-			break
-		}
 	}
-
-	return total, nil
 }
