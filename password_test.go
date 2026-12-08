@@ -6,7 +6,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/crypto/bcrypt"
 
 	"ella.to/crypto"
 )
@@ -57,16 +56,16 @@ func TestPasswordWithCustomCost(t *testing.T) {
 	password := "testpassword"
 
 	// Test with minimum cost (faster for testing)
-	hash, err := crypto.HashPassword(password, crypto.WithCost(bcrypt.MinCost))
+	hash, err := crypto.HashPassword(password, crypto.WithCost(3))
 	require.NoError(t, err)
 
-	assert.True(t, crypto.CheckPasswordHash(hash, password, crypto.WithCost(bcrypt.MinCost)))
+	assert.True(t, crypto.CheckPasswordHash(hash, password, crypto.WithCost(3)))
 
 	// Test with higher cost
-	hash2, err := crypto.HashPassword(password, crypto.WithCost(bcrypt.DefaultCost))
+	hash2, err := crypto.HashPassword(password, crypto.WithCost(4))
 	require.NoError(t, err)
 
-	assert.True(t, crypto.CheckPasswordHash(hash2, password, crypto.WithCost(bcrypt.DefaultCost)))
+	assert.True(t, crypto.CheckPasswordHash(hash2, password, crypto.WithCost(4)))
 
 	// Hashes should be different even for same password
 	assert.NotEqual(t, hash, hash2)
@@ -141,9 +140,9 @@ func TestPasswordCombinations(t *testing.T) {
 		{
 			"cost only",
 			func() (string, bool) {
-				hash, err := crypto.HashPassword(password, crypto.WithCost(bcrypt.MinCost))
+				hash, err := crypto.HashPassword(password, crypto.WithCost(3))
 				require.NoError(t, err)
-				return hash, crypto.CheckPasswordHash(hash, password, crypto.WithCost(bcrypt.MinCost))
+				return hash, crypto.CheckPasswordHash(hash, password, crypto.WithCost(3))
 			},
 		},
 		{
@@ -157,25 +156,25 @@ func TestPasswordCombinations(t *testing.T) {
 		{
 			"salt and cost",
 			func() (string, bool) {
-				hash, err := crypto.HashPassword(password, crypto.WithSalt(salt), crypto.WithCost(bcrypt.MinCost))
+				hash, err := crypto.HashPassword(password, crypto.WithSalt(salt), crypto.WithCost(3))
 				require.NoError(t, err)
-				return hash, crypto.CheckPasswordHash(hash, password, crypto.WithSalt(salt), crypto.WithCost(bcrypt.MinCost))
+				return hash, crypto.CheckPasswordHash(hash, password, crypto.WithSalt(salt), crypto.WithCost(3))
 			},
 		},
 		{
 			"pepper and cost",
 			func() (string, bool) {
-				hash, err := crypto.HashPassword(password, crypto.WithPepper(pepper), crypto.WithCost(bcrypt.MinCost))
+				hash, err := crypto.HashPassword(password, crypto.WithPepper(pepper), crypto.WithCost(3))
 				require.NoError(t, err)
-				return hash, crypto.CheckPasswordHash(hash, password, crypto.WithPepper(pepper), crypto.WithCost(bcrypt.MinCost))
+				return hash, crypto.CheckPasswordHash(hash, password, crypto.WithPepper(pepper), crypto.WithCost(3))
 			},
 		},
 		{
 			"all options",
 			func() (string, bool) {
-				hash, err := crypto.HashPassword(password, crypto.WithSalt(salt), crypto.WithPepper(pepper), crypto.WithCost(bcrypt.MinCost))
+				hash, err := crypto.HashPassword(password, crypto.WithSalt(salt), crypto.WithPepper(pepper), crypto.WithCost(3))
 				require.NoError(t, err)
-				return hash, crypto.CheckPasswordHash(hash, password, crypto.WithSalt(salt), crypto.WithPepper(pepper), crypto.WithCost(bcrypt.MinCost))
+				return hash, crypto.CheckPasswordHash(hash, password, crypto.WithSalt(salt), crypto.WithPepper(pepper), crypto.WithCost(3))
 			},
 		},
 	}
@@ -203,8 +202,8 @@ func TestPasswordCombinations(t *testing.T) {
 func TestPasswordLongValues(t *testing.T) {
 	t.Parallel()
 
-	// Test with moderately long password (bcrypt has a 72 byte limit)
-	// so we test with values that stay within that limit
+	// Test with a long password, salt and pepper
+	// (Argon2id has no length limit)
 	longPassword := strings.Repeat("a", 50)
 	longSalt := strings.Repeat("s", 10)
 	longPepper := strings.Repeat("p", 10)
@@ -243,7 +242,7 @@ func TestPasswordInvalidHash(t *testing.T) {
 
 	password := "password"
 
-	// Test with invalid bcrypt hash
+	// Test with hashes that are not Argon2id
 	invalidHashes := []string{
 		"",
 		"invalid",
@@ -266,17 +265,40 @@ func TestPasswordConsistency(t *testing.T) {
 	salt := "testSalt"
 	pepper := "testPepper"
 
-	// Hash the same password multiple times - hashes should be different due to bcrypt salt
+	// Hash the same password multiple times - hashes should be different due to the random salt
 	hash1, err := crypto.HashPassword(password, crypto.WithSalt(salt), crypto.WithPepper(pepper))
 	require.NoError(t, err)
 
 	hash2, err := crypto.HashPassword(password, crypto.WithSalt(salt), crypto.WithPepper(pepper))
 	require.NoError(t, err)
 
-	// Hashes should be different (bcrypt adds its own random salt)
+	// Hashes should be different (each hash has its own random salt)
 	assert.NotEqual(t, hash1, hash2)
 
 	// But both should verify correctly
 	assert.True(t, crypto.CheckPasswordHash(hash1, password, crypto.WithSalt(salt), crypto.WithPepper(pepper)))
 	assert.True(t, crypto.CheckPasswordHash(hash2, password, crypto.WithSalt(salt), crypto.WithPepper(pepper)))
+}
+
+// Passwords: Argon2id, 64 MiB, 3 passes, a random salt per hash.
+func TestPasswordArgon2id(t *testing.T) {
+	h1, err := crypto.HashPassword("correct horse")
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(h1, "$argon2id$v=19$m=65536,t=3,p=4$"), h1)
+	h2, err := crypto.HashPassword("correct horse")
+	require.NoError(t, err)
+	require.NotEqual(t, h1, h2, "a random salt per hash")
+	require.True(t, crypto.CheckPasswordHash(h1, "correct horse"))
+	require.False(t, crypto.CheckPasswordHash(h1, "correct horsE"))
+
+	// WithCost raises the passes, never lowers them below 3
+	h3, _ := crypto.HashPassword("x", crypto.WithCost(1))
+	require.Contains(t, h3, ",t=3,")
+	h4, _ := crypto.HashPassword("x", crypto.WithCost(5))
+	require.Contains(t, h4, ",t=5,")
+	require.True(t, crypto.CheckPasswordHash(h4, "x"))
+
+	// a changed hash, or one asking for absurd costs, is refused
+	require.False(t, crypto.CheckPasswordHash(strings.Replace(h1, "m=65536", "m=999999999", 1), "correct horse"))
+	require.False(t, crypto.CheckPasswordHash(strings.Replace(h1, "$argon2id$", "$argon2i$", 1), "correct horse"))
 }
