@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"ella.to/crypto"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // Benchmark key operations
@@ -92,20 +91,35 @@ func BenchmarkPublicKeyDecode(b *testing.B) {
 	}
 }
 
-func BenchmarkSharedKey(b *testing.B) {
-	_, priv1, err := crypto.GenerateKey()
-	if err != nil {
-		b.Fatal(err)
-	}
-
-	pub2, _, err := crypto.GenerateKey()
+func BenchmarkEncapsulate(b *testing.B) {
+	pub, _, err := crypto.GenerateKey()
 	if err != nil {
 		b.Fatal(err)
 	}
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = priv1.SharedKey(pub2)
+		if _, _, err := pub.Encapsulate(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDecapsulate(b *testing.B) {
+	pub, priv, err := crypto.GenerateKey()
+	if err != nil {
+		b.Fatal(err)
+	}
+	_, enc, err := pub.Encapsulate()
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := priv.Decapsulate(enc); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -291,7 +305,7 @@ func BenchmarkHashPassword(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, err := crypto.HashPassword(password, crypto.WithCost(bcrypt.MinCost))
+		_, err := crypto.HashPassword(password, crypto.WithCost(3))
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -304,7 +318,7 @@ func BenchmarkHashPasswordWithSalt(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, err := crypto.HashPassword(password, crypto.WithSalt(salt), crypto.WithCost(bcrypt.MinCost))
+		_, err := crypto.HashPassword(password, crypto.WithSalt(salt), crypto.WithCost(3))
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -317,7 +331,7 @@ func BenchmarkHashPasswordWithPepper(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, err := crypto.HashPassword(password, crypto.WithPepper(pepper), crypto.WithCost(bcrypt.MinCost))
+		_, err := crypto.HashPassword(password, crypto.WithPepper(pepper), crypto.WithCost(3))
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -331,7 +345,7 @@ func BenchmarkHashPasswordAll(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, err := crypto.HashPassword(password, crypto.WithSalt(salt), crypto.WithPepper(pepper), crypto.WithCost(bcrypt.MinCost))
+		_, err := crypto.HashPassword(password, crypto.WithSalt(salt), crypto.WithPepper(pepper), crypto.WithCost(3))
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -340,14 +354,14 @@ func BenchmarkHashPasswordAll(b *testing.B) {
 
 func BenchmarkCheckPasswordHash(b *testing.B) {
 	password := "testpassword123"
-	hash, err := crypto.HashPassword(password, crypto.WithCost(bcrypt.MinCost))
+	hash, err := crypto.HashPassword(password, crypto.WithCost(3))
 	if err != nil {
 		b.Fatal(err)
 	}
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = crypto.CheckPasswordHash(hash, password, crypto.WithCost(bcrypt.MinCost))
+		_ = crypto.CheckPasswordHash(hash, password, crypto.WithCost(3))
 	}
 }
 

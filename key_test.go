@@ -1,293 +1,214 @@
 package crypto_test
 
 import (
+	"encoding/json"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"ella.to/crypto"
 )
 
-func TestSign(t *testing.T) {
-	t.Parallel()
-
-	pub, priv, err := crypto.GenerateKey()
-	assert.NoError(t, err)
-
-	data := []byte("hello world")
-
-	signature := priv.Sign(data)
-
-	assert.True(t, pub.Verify(signature))
-	assert.Equal(t, len(data)+crypto.SignOverhead, len(signature))
-	assert.Equal(t, data, []byte(signature[crypto.SignOverhead:]))
-}
-
 func TestGenerateKey(t *testing.T) {
-	t.Parallel()
-
 	pub, priv, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	require.NotNil(t, pub)
-	require.NotNil(t, priv)
+	require.True(t, pub.Equal(priv.PublicKey()))
 
-	// Test that generated keys are different each time
-	pub2, priv2, err := crypto.GenerateKey()
+	pub2, _, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	assert.NotEqual(t, pub.String(), pub2.String())
-	assert.NotEqual(t, priv.String(), priv2.String())
+	require.False(t, pub.Equal(pub2))
 }
 
-func TestPrivateKeyEncodeDecode(t *testing.T) {
-	t.Parallel()
-
-	_, priv, err := crypto.GenerateKey()
+func TestSign(t *testing.T) {
+	pub, priv, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	other, _, err := crypto.GenerateKey()
 	require.NoError(t, err)
 
-	// Test encoding
-	encoded, err := priv.Encode()
-	require.NoError(t, err)
-	assert.Equal(t, crypto.PrivateKeySize, len(encoded))
+	data := []byte("important data")
+	signed := priv.Sign(data)
+	require.Len(t, signed, crypto.SignatureSize+len(data))
+	require.Equal(t, data, signed.Data())
+	require.True(t, pub.Verify(signed))
+	require.False(t, other.Verify(signed), "another key's signature")
 
-	// Test decoding
-	priv2 := &crypto.PrivateKey{}
-	err = priv2.Decode(encoded)
-	require.NoError(t, err)
+	changed := append(crypto.Signed{}, signed...)
+	changed[len(changed)-1] ^= 1
+	require.False(t, pub.Verify(changed), "a changed message")
+	changed = append(crypto.Signed{}, signed...)
+	changed[0] ^= 1
+	require.False(t, pub.Verify(changed), "a changed signature")
+	require.False(t, pub.Verify(signed[:10]), "too short")
+	require.Nil(t, crypto.Signed("short").Data())
 
-	// Verify they're the same
-	encoded2, err := priv2.Encode()
-	require.NoError(t, err)
-	assert.Equal(t, encoded, encoded2)
+	sig := priv.SignDetached(data)
+	require.Len(t, sig, crypto.SignatureSize)
+	require.True(t, pub.VerifyDetached(data, sig))
+	require.False(t, pub.VerifyDetached([]byte("other data"), sig))
+
+	// hedged signing: two signatures of the same data differ, both verify
+	require.NotEqual(t, sig, priv.SignDetached(data))
 }
 
-func TestPublicKeyEncodeDecode(t *testing.T) {
-	t.Parallel()
-
-	pub, _, err := crypto.GenerateKey()
+func TestPublicKeyEncryption(t *testing.T) {
+	pub, priv, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	_, other, err := crypto.GenerateKey()
 	require.NoError(t, err)
 
-	// Test encoding
-	encoded, err := pub.Encode()
+	for _, size := range []int{0, 1, 1000, 1 << 20} {
+		data := make([]byte, size)
+		for i := range data {
+			data[i] = byte(i)
+		}
+		sealed, err := pub.Encrypt(data, []byte("aad"))
+		require.NoError(t, err)
+		require.Len(t, sealed, size+crypto.PublicEncryptionOverhead)
+
+		got, err := priv.Decrypt(sealed, []byte("aad"))
+		require.NoError(t, err)
+		require.Equal(t, data, append([]byte{}, got...))
+
+		_, err = priv.Decrypt(sealed, []byte("other aad"))
+		require.ErrorIs(t, err, crypto.ErrDecryptMsg)
+		_, err = other.Decrypt(sealed, []byte("aad"))
+		require.ErrorIs(t, err, crypto.ErrDecryptMsg)
+	}
+
+	sealed, err := pub.Encrypt([]byte("hello"), nil)
 	require.NoError(t, err)
-	assert.Equal(t, crypto.PublicKeySize, len(encoded))
+	sealed[len(sealed)-1] ^= 1
+	_, err = priv.Decrypt(sealed, nil)
+	require.ErrorIs(t, err, crypto.ErrDecryptMsg)
+	_, err = priv.Decrypt(sealed[:100], nil)
+	require.ErrorIs(t, err, crypto.ErrDecryptMsg)
 
-	// Test decoding
-	pub2 := &crypto.PublicKey{}
-	err = pub2.Decode(encoded)
-	require.NoError(t, err)
-
-	// Verify they're the same
-	encoded2, err := pub2.Encode()
-	require.NoError(t, err)
-	assert.Equal(t, encoded, encoded2)
-}
-
-func TestPrivateKeyStringMarshal(t *testing.T) {
-	t.Parallel()
-
-	_, priv, err := crypto.GenerateKey()
-	require.NoError(t, err)
-
-	// Test String() method
-	str := priv.String()
-	assert.Equal(t, crypto.PrivateKeySize*2, len(str)) // hex encoding doubles length
-
-	// Test MarshalText
-	marshaled, err := priv.MarshalText()
-	require.NoError(t, err)
-	assert.Equal(t, str, string(marshaled))
-
-	// Test UnmarshalText
-	priv2 := &crypto.PrivateKey{}
-	err = priv2.UnmarshalText(marshaled)
-	require.NoError(t, err)
-	assert.Equal(t, priv.String(), priv2.String())
-}
-
-func TestPublicKeyStringMarshal(t *testing.T) {
-	t.Parallel()
-
-	pub, _, err := crypto.GenerateKey()
-	require.NoError(t, err)
-
-	// Test String() method
-	str := pub.String()
-	assert.Equal(t, crypto.PublicKeySize*2, len(str)) // hex encoding doubles length
-
-	// Test MarshalText
-	marshaled, err := pub.MarshalText()
-	require.NoError(t, err)
-	assert.Equal(t, str, string(marshaled))
-
-	// Test UnmarshalText
-	pub2 := &crypto.PublicKey{}
-	err = pub2.UnmarshalText(marshaled)
-	require.NoError(t, err)
-	assert.Equal(t, pub.String(), pub2.String())
+	// a fresh encapsulation every time: the same message never looks the same
+	a, _ := pub.Encrypt([]byte("same"), nil)
+	b, _ := pub.Encrypt([]byte("same"), nil)
+	require.NotEqual(t, a, b)
 }
 
 func TestSharedKey(t *testing.T) {
-	t.Parallel()
-
-	pub1, priv1, err := crypto.GenerateKey()
+	pub, priv, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	_, other, err := crypto.GenerateKey()
 	require.NoError(t, err)
 
-	pub2, priv2, err := crypto.GenerateKey()
+	shared, enc, err := pub.Encapsulate()
 	require.NoError(t, err)
+	require.Len(t, enc, crypto.EncapsulationSize)
 
-	shared1 := priv1.SharedKey(pub2)
-	shared2 := priv2.SharedKey(pub1)
+	got, err := priv.Decapsulate(enc)
+	require.NoError(t, err)
+	require.Equal(t, shared, got)
 
-	assert.Equal(t, shared1, shared2)
-	assert.Equal(t, 32, len(shared1))
+	wrong, err := other.Decapsulate(enc)
+	require.NoError(t, err, "ML-KEM rejects implicitly: a wrong key gives a wrong, random key")
+	require.NotEqual(t, shared, wrong)
+
+	_, err = priv.Decapsulate(enc[:10])
+	require.ErrorIs(t, err, crypto.ErrWrongFormat)
+
+	// the shared key encrypts like any other
+	ct, err := crypto.Encrypt(shared, []byte("secret message"))
+	require.NoError(t, err)
+	pt, err := crypto.Decrypt(got, ct)
+	require.NoError(t, err)
+	require.Equal(t, "secret message", string(pt))
+
+	again, enc2, err := pub.Encapsulate()
+	require.NoError(t, err)
+	require.NotEqual(t, shared, again)
+	require.NotEqual(t, enc, enc2)
 }
 
-func TestPublicKeyHash(t *testing.T) {
-	t.Parallel()
-
-	pub, _, err := crypto.GenerateKey()
-	require.NoError(t, err)
-
-	hash1, err := pub.Hash()
-	require.NoError(t, err)
-
-	hash2, err := pub.Hash()
-	require.NoError(t, err)
-
-	// Hash should be deterministic
-	assert.Equal(t, hash1, hash2)
-
-	// Different keys should have different hashes
-	pub3, _, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	hash3, err := pub3.Hash()
-	require.NoError(t, err)
-	assert.NotEqual(t, hash1, hash3)
-}
-
-func TestParseKeys(t *testing.T) {
-	t.Parallel()
-
+func TestKeyEncoding(t *testing.T) {
 	pub, priv, err := crypto.GenerateKey()
 	require.NoError(t, err)
 
-	// Test ParsePublicKey
-	pubParsed, err := crypto.ParsePublicKey(pub.String())
+	pb, err := pub.Encode()
 	require.NoError(t, err)
-	assert.Equal(t, pub.String(), pubParsed.String())
+	require.Len(t, pb, crypto.PublicKeySize)
+	kb, err := priv.Encode()
+	require.NoError(t, err)
+	require.Len(t, kb, crypto.PrivateKeySize)
 
-	// Test ParsePrivateKey
-	privParsed, err := crypto.ParsePrivateKey(priv.String())
+	var pub2 crypto.PublicKey
+	require.NoError(t, pub2.Decode(pb))
+	require.True(t, pub.Equal(&pub2))
+	var priv2 crypto.PrivateKey
+	require.NoError(t, priv2.Decode(kb))
+	require.True(t, pub.Equal(priv2.PublicKey()))
+
+	// what one decoded key does, the other undoes
+	sealed, err := pub2.Encrypt([]byte("x"), nil)
 	require.NoError(t, err)
-	assert.Equal(t, priv.String(), privParsed.String())
+	_, err = priv2.Decrypt(sealed, nil)
+	require.NoError(t, err)
+	require.True(t, pub.Verify(priv2.Sign([]byte("y"))))
+
+	// strings and JSON
+	pub3, err := crypto.ParsePublicKey(pub.String())
+	require.NoError(t, err)
+	require.True(t, pub.Equal(pub3))
+	priv3, err := crypto.ParsePrivateKey(priv.String())
+	require.NoError(t, err)
+	require.Equal(t, priv.String(), priv3.String())
+
+	type pair struct {
+		Pub    *crypto.PublicKey  `json:"pub"`
+		Priv   *crypto.PrivateKey `json:"priv"`
+		Signed crypto.Signed      `json:"signed"`
+	}
+	raw, err := json.Marshal(pair{pub, priv, priv.Sign([]byte("z"))})
+	require.NoError(t, err)
+	var back pair
+	require.NoError(t, json.Unmarshal(raw, &back))
+	require.True(t, pub.Equal(back.Pub))
+	require.Equal(t, priv.String(), back.Priv.String())
+	require.True(t, back.Pub.Verify(back.Signed))
+
+	h1, err := pub.Hash()
+	require.NoError(t, err)
+	h2, err := pub3.Hash()
+	require.NoError(t, err)
+	require.Equal(t, h1, h2)
 }
 
-func TestSignedStringMarshal(t *testing.T) {
-	t.Parallel()
-
-	_, priv, err := crypto.GenerateKey()
-	require.NoError(t, err)
-
-	data := []byte("test data")
-	signature := priv.Sign(data)
-
-	// Test String() method
-	str := signature.String()
-	assert.Equal(t, len(signature)*2, len(str)) // hex encoding doubles length
-
-	// Test MarshalText
-	marshaled, err := signature.MarshalText()
-	require.NoError(t, err)
-	assert.Equal(t, str, string(marshaled))
-
-	// Test UnmarshalText
-	var signature2 crypto.Signed
-	err = signature2.UnmarshalText(marshaled)
-	require.NoError(t, err)
-	assert.Equal(t, signature, signature2)
-}
-
-func TestKeyErrorCases(t *testing.T) {
-	t.Parallel()
-
-	t.Run("PrivateKey wrong size decode", func(t *testing.T) {
-		priv := &crypto.PrivateKey{}
-		err := priv.Decode([]byte("too short"))
-		assert.Equal(t, crypto.ErrWrongFormat, err)
-	})
-
-	t.Run("PublicKey wrong size decode", func(t *testing.T) {
-		pub := &crypto.PublicKey{}
-		err := pub.Decode([]byte("too short"))
-		assert.Equal(t, crypto.ErrWrongFormat, err)
-	})
-
-	t.Run("PrivateKey invalid hex", func(t *testing.T) {
-		priv := &crypto.PrivateKey{}
-		err := priv.UnmarshalText([]byte("invalid hex"))
-		assert.Error(t, err)
-	})
-
-	t.Run("PublicKey invalid hex", func(t *testing.T) {
-		pub := &crypto.PublicKey{}
-		err := pub.UnmarshalText([]byte("invalid hex"))
-		assert.Error(t, err)
-	})
-
-	t.Run("Signed invalid hex", func(t *testing.T) {
-		var signed crypto.Signed
-		err := signed.UnmarshalText([]byte("invalid hex"))
-		assert.Error(t, err)
-	})
-
-	t.Run("ParsePublicKey invalid hex", func(t *testing.T) {
-		_, err := crypto.ParsePublicKey("invalid hex")
-		assert.Error(t, err)
-	})
-
-	t.Run("ParsePrivateKey invalid hex", func(t *testing.T) {
-		_, err := crypto.ParsePrivateKey("invalid hex")
-		assert.Error(t, err)
-	})
-
-	t.Run("ParsePublicKey wrong size", func(t *testing.T) {
-		_, err := crypto.ParsePublicKey("deadbeef")
-		assert.Equal(t, crypto.ErrWrongFormat, err)
-	})
-
-	t.Run("ParsePrivateKey wrong size", func(t *testing.T) {
-		_, err := crypto.ParsePrivateKey("deadbeef")
-		assert.Equal(t, crypto.ErrWrongFormat, err)
-	})
-}
-
-func TestSignVerifyInvalidSignature(t *testing.T) {
-	t.Parallel()
-
+func TestKeyDecodeErrors(t *testing.T) {
 	pub, priv, err := crypto.GenerateKey()
 	require.NoError(t, err)
+	pb, _ := pub.Encode()
+	kb, _ := priv.Encode()
 
-	data := []byte("hello world")
-	signature := priv.Sign(data)
+	var p crypto.PublicKey
+	var k crypto.PrivateKey
+	require.ErrorIs(t, p.Decode(pb[:100]), crypto.ErrWrongFormat)
+	require.ErrorIs(t, k.Decode(kb[:10]), crypto.ErrWrongFormat)
 
-	// Valid signature should verify
-	assert.True(t, pub.Verify(signature))
+	// another version byte: a key from another suite
+	pb[0], kb[0] = 9, 9
+	require.ErrorIs(t, p.Decode(pb), crypto.ErrWrongFormat)
+	require.ErrorIs(t, k.Decode(kb), crypto.ErrWrongFormat)
 
-	// Invalid signature should not verify
-	invalidSig := make([]byte, len(signature))
-	copy(invalidSig, signature)
-	invalidSig[0] ^= 0xFF // flip some bits
-	assert.False(t, pub.Verify(invalidSig))
+	// v0.0.x keys (64 and 96 bytes) are refused, not misread
+	require.ErrorIs(t, p.Decode(make([]byte, 64)), crypto.ErrWrongFormat)
+	require.ErrorIs(t, k.Decode(make([]byte, 96)), crypto.ErrWrongFormat)
 
-	// Wrong public key should not verify
-	pub2, _, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	assert.False(t, pub2.Verify(signature))
+	_, err = crypto.ParsePublicKey("not hex")
+	require.Error(t, err)
+	_, err = crypto.ParsePrivateKey("abcd")
+	require.ErrorIs(t, err, crypto.ErrWrongFormat)
+}
 
-	// Empty signature should not verify
-	assert.False(t, pub.Verify([]byte{}))
-
-	// Short signature should not verify
-	assert.False(t, pub.Verify(signature[:10]))
+// Key derivation: HKDF-SHA-512, a key per purpose from one root.
+func TestDeriveKey(t *testing.T) {
+	var root [32]byte
+	root[0] = 1
+	a, b := crypto.DeriveKey(root, "files"), crypto.DeriveKey(root, "names")
+	require.NotEqual(t, a, b)
+	require.Equal(t, a, crypto.DeriveKey(root, "files"))
+	root[0] = 2
+	require.NotEqual(t, a, crypto.DeriveKey(root, "files"))
 }
