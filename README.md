@@ -12,141 +12,168 @@
 [![Go Report Card](https://goreportcard.com/badge/ella.to/crypto)](https://goreportcard.com/report/ella.to/crypto)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-**crypto** provides key generation, encryption, digital signatures, and password hashing for Go applications.
+**crypto** is post-quantum encryption, signatures and password hashing for Go, on the standard library.
 
 </div>
+
+## Post-quantum, from v0.1.0
+
+Data encrypted today can be stored now and decrypted later, once quantum
+computers break the elliptic curves it relied on ("harvest now, decrypt
+later"). From **v0.1.0**, ella.to/crypto uses only algorithms that resist
+them, at the strongest level each standard defines (NIST category 5, as
+CNSA 2.0 requires), all from Go's standard library but Argon2id:
+
+| | Algorithm | |
+| --- | --- | --- |
+| **Sharing** | ML-KEM-1024 (FIPS 203) | a fresh key per message, for the holder of one private key only |
+| **Signatures** | ML-DSA-87 (FIPS 204) | |
+| **Encryption** | AES-256-GCM | authenticated; a random nonce per write |
+| **Key derivation** | HKDF-SHA-512 | every key from one random 256-bit root |
+| **Naming** | HMAC-SHA-512 | a keyed hash: names that reveal nothing |
+| **Padding** | 2ⁿ bytes, ≥ 512 | a PIN and a paragraph look the same |
+| **Passwords** | Argon2id | 64 MiB, 3 passes, a random salt per hash |
+
+v0.0.x (Curve25519, Ed25519, NaCl, bcrypt) is not compatible: its keys,
+ciphertexts and password hashes don't open with v0.1.0. To move data,
+decrypt it with v0.0.5 and encrypt it again with v0.1.0; to move users,
+re-hash each password at their next login. See [Changes](#changes-from-v00x).
 
 ## Installation
 
 ```bash
-go get ella.to/crypto@v0.0.4
+go get ella.to/crypto@v0.1.0
 ```
 
-## Key Pairs
+Go 1.27 or later (`crypto/mlkem`, `crypto/mldsa`).
 
-Generate a public/private key pair for encryption and signing. Keys are Curve25519 for key exchange and Ed25519 for signatures.
+## Keys
 
 ```go
 pub, priv, err := crypto.GenerateKey()
 ```
 
-### Serialization
-
-Keys can be encoded to bytes, hex strings, and support JSON marshaling out of the box:
+A private key is one random 256-bit root; its ML-KEM-1024 and ML-DSA-87
+keys are derived from it with HKDF-SHA-512. Keys encode to bytes and hex,
+and marshal as text (JSON):
 
 ```go
-// To hex string
-fmt.Println(pub.String())  // "a1b2c3..."
-fmt.Println(priv.String()) // "d4e5f6..."
-
-// From hex string
-pub, err := crypto.ParsePublicKey("a1b2c3...")
-priv, err := crypto.ParsePrivateKey("d4e5f6...")
-
-// Binary encode/decode
-data, _ := pub.Encode()   // 64 bytes
-err = pub.Decode(data)
-
-data, _ = priv.Encode()   // 96 bytes
-err = priv.Decode(data)
+pub, err := crypto.ParsePublicKey(pub.String())   // 4161 bytes, as hex
+priv, err := crypto.ParsePrivateKey(priv.String()) // 33 bytes, as hex
+h, err := pub.Hash()                               // SHA-256 of the public key
 ```
 
-Both key types implement `encoding.TextMarshaler` and `encoding.TextUnmarshaler`, so they work directly with `json.Marshal`/`json.Unmarshal`.
+Pin a person's public key the first time you see it (`pub.Hash()`), and
+refuse a different one after.
 
-### Hashing a Public Key
+## Sharing
+
+Encrypt for one person: a fresh ML-KEM-1024 key per message, which only
+their private key recovers. `aad` (may be nil) is authenticated, not
+encrypted.
 
 ```go
-h, err := pub.Hash() // returns a hash.Hash (SHA-256 of the public key bytes)
+sealed, err := pub.Encrypt(data, aad)
+data, err := priv.Decrypt(sealed, aad)
+```
+
+Or share a 256-bit key, to encrypt much with:
+
+```go
+key, encapsulation, err := pub.Encapsulate() // send them encapsulation
+key, err := priv.Decapsulate(encapsulation)  // they get the same key
 ```
 
 ## Encryption
 
-### Symmetric Encryption
-
-Encrypt and decrypt data using a shared 32-byte key. Uses NaCl secretbox under the hood — each message gets a random 24-byte nonce prepended to the ciphertext.
+AES-256-GCM, a random nonce per message:
 
 ```go
-var key [32]byte
-// ... fill key ...
+sealed, err := crypto.Encrypt(key, data)       // key is [32]byte
+data, err := crypto.Decrypt(key, sealed)
 
-ciphertext, err := crypto.Encrypt(key, plaintext)
-plaintext, err := crypto.Decrypt(key, ciphertext)
+sealed, err := crypto.Seal(&key, data, aad)    // with additional data
+data, err := crypto.Open(&key, sealed, aad)
+
+dst, err = crypto.EncryptAppend(dst, &key, data) // no allocation when dst has room
+dst, err = crypto.DecryptAppend(dst, &key, sealed)
 ```
 
-### Shared Key (ECDH)
+`crypto.EncryptionOverhead` (28 bytes) is what a message gains.
 
-Two parties can derive the same shared key from their key pairs. This is the typical pattern for end-to-end encryption:
+### Streams
+
+For data too big for memory, in blocks:
 
 ```go
-pubA, privA, _ := crypto.GenerateKey()
-pubB, privB, _ := crypto.GenerateKey()
-
-// Both sides derive the same key
-sharedA := privA.SharedKey(pubB)
-sharedB := privB.SharedKey(pubA)
-// sharedA == sharedB
-
-ciphertext, _ := crypto.Encrypt(sharedA, []byte("secret message"))
-plaintext, _ := crypto.Decrypt(sharedB, ciphertext)
+n, err := crypto.EncryptStream(key, 64*1024, w, r)
+n, err := crypto.DecryptStream(key, 64*1024, w, r) // the same block size
 ```
 
-### Streaming Encryption
+Each stream gets its own key (HKDF-SHA-512 from the key and a random
+salt), and each block authenticates its number and whether it is the last:
+blocks can't be reordered, dropped or moved between streams, and a stream
+cut short is refused. A stream adds `crypto.StreamHeaderSize` (32 bytes),
+and each block `crypto.StreamOverhead` (28).
 
-For large data, use streaming encryption to avoid loading everything into memory. Data is processed in blocks of a configurable size:
+## Key derivation, naming, padding
 
 ```go
-// Encrypt from reader to writer
-n, err := crypto.EncryptStream(key, 1024, writer, reader)
+filesKey := crypto.DeriveKey(root, "files")          // HKDF-SHA-512: a key per purpose
+name := crypto.Name(namesKey, space, path)           // HMAC-SHA-512, hex: a row's name
 
-// Decrypt from reader to writer
-n, err := crypto.DecryptStream(key, 1024, writer, reader)
+sealed, err := crypto.Encrypt(key, crypto.Pad(pin))  // padded to 512, 1024, 2048... bytes
+padded, err := crypto.Decrypt(key, sealed)
+pin, err := crypto.Unpad(padded)
 ```
 
-The block size must match between encryption and decryption. Each block is independently encrypted, so you get the overhead of a nonce + authentication tag per block.
+## Signatures
 
-The overhead per block is defined by `crypto.EncryptionOverhead` (24 bytes nonce + NaCl box overhead).
-
-## Digital Signatures
-
-Sign data with a private key and verify with the corresponding public key:
+ML-DSA-87, hedged (randomized):
 
 ```go
-pub, priv, _ := crypto.GenerateKey()
+signed := priv.Sign(data)           // signature, then data
+ok := pub.Verify(signed)
+data := signed.Data()
 
-signed := priv.Sign([]byte("important data"))
-fmt.Println(signed.String()) // hex-encoded signature
-
-valid := pub.Verify(signed)  // true
+sig := priv.SignDetached(data)      // 4627 bytes
+ok := pub.VerifyDetached(data, sig)
 ```
 
-The `Signed` type also supports text marshaling for JSON serialization.
+For a login, have the server send a random challenge, sign it, and let
+the server verify the signature: it never sees a password.
 
-## Password Hashing
+## Passwords
 
-Hash and verify passwords using bcrypt. Supports optional salt and pepper for additional security:
+Argon2id: 64 MiB, 3 passes, a random 16-byte salt per hash, in the
+standard `$argon2id$v=19$m=65536,t=3,p=4$…` encoding:
 
 ```go
-// Basic usage
 hashed, err := crypto.HashPassword("my-password")
-ok := crypto.CheckPasswordHash(hashed, "my-password") // true
+ok := crypto.CheckPasswordHash(hashed, "my-password")
 
-// With salt and pepper
-hashed, err := crypto.HashPassword("my-password",
-    crypto.WithSalt("user-specific-salt"),
-    crypto.WithPepper("app-secret-pepper"),
-)
-ok := crypto.CheckPasswordHash(hashed, "my-password",
-    crypto.WithSalt("user-specific-salt"),
-    crypto.WithPepper("app-secret-pepper"),
-)
+// your own salt and an application pepper, given again to check
+hashed, err := crypto.HashPassword("my-password", crypto.WithSalt(userID), crypto.WithPepper(pepper))
+ok := crypto.CheckPasswordHash(hashed, "my-password", crypto.WithSalt(userID), crypto.WithPepper(pepper))
 
-// Custom bcrypt cost
-hashed, err := crypto.HashPassword("my-password",
-    crypto.WithCost(12),
-)
+hashed, err := crypto.HashPassword("my-password", crypto.WithCost(4)) // more passes; never fewer than 3
 ```
 
-The salt and pepper values are concatenated with the password before hashing (salt + password + pepper), so the same options must be provided for both hashing and verification.
+## Changes from v0.0.x
+
+| v0.0.x | v0.1.0 |
+| --- | --- |
+| Curve25519 key exchange | ML-KEM-1024 |
+| Ed25519 signatures | ML-DSA-87 |
+| NaCl secretbox (XSalsa20-Poly1305) | AES-256-GCM |
+| bcrypt | Argon2id |
+| `priv.SharedKey(pub)` | `pub.Encapsulate()` and `priv.Decapsulate(encapsulation)`: a KEM shares a key one way, so the sender makes it and sends the encapsulation |
+| `EncryptionOverhead` 40 | 28 |
+| stream blocks sealed alone | a stream header, and blocks bound to their number and position |
+
+Every other function keeps its name and signature. New: `pub.Encrypt`,
+`priv.Decrypt`, `Seal`, `Open`, `DeriveKey`, `KeyedHash`, `Name`, `Pad`,
+`Unpad`, `SignDetached`, `VerifyDetached`, `Signed.Data`.
 
 ## License
 
