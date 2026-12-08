@@ -4,278 +4,198 @@ import (
 	"bytes"
 	"crypto/rand"
 	"errors"
-	"fmt"
 	"io"
 	"testing"
+	"testing/iotest"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"ella.to/crypto"
 )
 
+func newKey(t testing.TB) [32]byte {
+	var key [32]byte
+	_, err := rand.Read(key[:])
+	require.NoError(t, err)
+	return key
+}
+
 func TestEncryptDecrypt(t *testing.T) {
-	t.Parallel()
+	key, other := newKey(t), newKey(t)
+	for _, size := range []int{0, 1, 100, 4096, 1 << 20} {
+		data := make([]byte, size)
+		rand.Read(data)
 
-	pub1, prv1, err := crypto.GenerateKey()
-	assert.NoError(t, err)
-
-	pub2, prv2, err := crypto.GenerateKey()
-	assert.NoError(t, err)
-
-	shared1 := prv1.SharedKey(pub2)
-	shared2 := prv2.SharedKey(pub1)
-
-	assert.Equal(t, shared1, shared2)
-
-	plaintext := []byte("hello world")
-
-	ciphertext, err := crypto.Encrypt(shared1, plaintext)
-	assert.NoError(t, err)
-
-	decrypted, err := crypto.Decrypt(shared2, ciphertext)
-	assert.NoError(t, err)
-
-	assert.Equal(t, plaintext, decrypted)
-}
-
-func TestEncryptDecryptStream(t *testing.T) {
-	t.Parallel()
-
-	var key [32]byte
-	_, err := io.ReadFull(rand.Reader, key[:])
-	assert.NoError(t, err)
-
-	plaintext := []byte("hello world")
-	plaintextReader := bytes.NewReader(plaintext)
-
-	var encrypted bytes.Buffer
-
-	total, err := crypto.EncryptStream(key, 5, &encrypted, plaintextReader)
-	assert.NoError(t, err)
-	assert.Equal(t, int64(len(plaintext)), total)
-	assert.NotEqual(t, plaintext, encrypted.Bytes())
-
-	var plaintextBuffer bytes.Buffer
-	total, err = crypto.DecryptStream(key, 5, &plaintextBuffer, &encrypted)
-	assert.NoError(t, err)
-	assert.Equal(t, int64(131), total)
-	assert.Equal(t, plaintext, plaintextBuffer.Bytes())
-}
-
-func TestEncryptDecryptEmptyData(t *testing.T) {
-	t.Parallel()
-
-	var key [32]byte
-	_, err := io.ReadFull(rand.Reader, key[:])
-	require.NoError(t, err)
-
-	plaintext := []byte{}
-
-	ciphertext, err := crypto.Encrypt(key, plaintext)
-	require.NoError(t, err)
-	assert.Equal(t, crypto.EncryptionOverhead, len(ciphertext))
-
-	decrypted, err := crypto.Decrypt(key, ciphertext)
-	require.NoError(t, err)
-	assert.Empty(t, decrypted)
-}
-
-func TestEncryptDecryptLargeData(t *testing.T) {
-	t.Parallel()
-
-	var key [32]byte
-	_, err := io.ReadFull(rand.Reader, key[:])
-	require.NoError(t, err)
-
-	// Test with 1MB of data
-	plaintext := make([]byte, 1024*1024)
-	_, err = io.ReadFull(rand.Reader, plaintext)
-	require.NoError(t, err)
-
-	ciphertext, err := crypto.Encrypt(key, plaintext)
-	require.NoError(t, err)
-	assert.Equal(t, len(plaintext)+crypto.EncryptionOverhead, len(ciphertext))
-
-	decrypted, err := crypto.Decrypt(key, ciphertext)
-	require.NoError(t, err)
-	assert.Equal(t, plaintext, decrypted)
-}
-
-func TestDecryptErrorCases(t *testing.T) {
-	t.Parallel()
-
-	var key [32]byte
-	_, err := io.ReadFull(rand.Reader, key[:])
-	require.NoError(t, err)
-
-	t.Run("too short data", func(t *testing.T) {
-		shortData := make([]byte, crypto.EncryptionOverhead-1)
-		_, err := crypto.Decrypt(key, shortData)
-		assert.Equal(t, io.ErrUnexpectedEOF, err)
-	})
-
-	t.Run("corrupted ciphertext", func(t *testing.T) {
-		plaintext := []byte("hello world")
-		ciphertext, err := crypto.Encrypt(key, plaintext)
+		sealed, err := crypto.Encrypt(key, data)
 		require.NoError(t, err)
+		require.Len(t, sealed, size+crypto.EncryptionOverhead)
 
-		// Corrupt the ciphertext
-		ciphertext[len(ciphertext)-1] ^= 0xFF
-
-		_, err = crypto.Decrypt(key, ciphertext)
-		assert.Equal(t, crypto.ErrDecryptMsg, err)
-	})
-
-	t.Run("wrong key", func(t *testing.T) {
-		var wrongKey [32]byte
-		_, err := io.ReadFull(rand.Reader, wrongKey[:])
+		got, err := crypto.Decrypt(key, sealed)
 		require.NoError(t, err)
+		require.True(t, bytes.Equal(data, got))
 
-		plaintext := []byte("hello world")
-		ciphertext, err := crypto.Encrypt(key, plaintext)
+		_, err = crypto.Decrypt(other, sealed)
+		require.ErrorIs(t, err, crypto.ErrDecryptMsg)
+	}
+
+	a, _ := crypto.Encrypt(key, []byte("same"))
+	b, _ := crypto.Encrypt(key, []byte("same"))
+	require.NotEqual(t, a, b, "a random nonce per message")
+}
+
+func TestDecryptErrors(t *testing.T) {
+	key := newKey(t)
+	sealed, err := crypto.Encrypt(key, []byte("hello"))
+	require.NoError(t, err)
+
+	for i := range sealed {
+		changed := append([]byte{}, sealed...)
+		changed[i] ^= 0x80
+		_, err := crypto.Decrypt(key, changed)
+		require.ErrorIs(t, err, crypto.ErrDecryptMsg, "byte %d changed", i)
+	}
+	_, err = crypto.Decrypt(key, sealed[:crypto.EncryptionOverhead-1])
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	_, err = crypto.Decrypt(key, nil)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+func TestSealOpenAAD(t *testing.T) {
+	key := newKey(t)
+	sealed, err := crypto.Seal(&key, []byte("data"), []byte("bound to this"))
+	require.NoError(t, err)
+	got, err := crypto.Open(&key, sealed, []byte("bound to this"))
+	require.NoError(t, err)
+	require.Equal(t, "data", string(got))
+	_, err = crypto.Open(&key, sealed, []byte("something else"))
+	require.ErrorIs(t, err, crypto.ErrDecryptMsg)
+	_, err = crypto.Open(&key, sealed, nil)
+	require.ErrorIs(t, err, crypto.ErrDecryptMsg)
+}
+
+func TestAppend(t *testing.T) {
+	key := newKey(t)
+	dst := make([]byte, 3, 3+5+crypto.EncryptionOverhead)
+	copy(dst, "abc")
+	out, err := crypto.EncryptAppend(dst, &key, []byte("hello"))
+	require.NoError(t, err)
+	require.Equal(t, "abc", string(out[:3]))
+	require.Equal(t, &dst[:1][0], &out[:1][0], "no allocation when dst has room")
+
+	plain, err := crypto.DecryptAppend([]byte("xyz"), &key, out[3:])
+	require.NoError(t, err)
+	require.Equal(t, "xyzhello", string(plain))
+
+	bad := append([]byte{}, out[3:]...)
+	bad[len(bad)-1] ^= 1
+	same, err := crypto.DecryptAppend([]byte("xyz"), &key, bad)
+	require.ErrorIs(t, err, crypto.ErrDecryptMsg)
+	require.Equal(t, "xyz", string(same))
+	_, err = crypto.DecryptAppend(nil, &key, []byte("short"))
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+func encryptStream(t *testing.T, key [32]byte, bs int, data []byte) []byte {
+	t.Helper()
+	var enc bytes.Buffer
+	n, err := crypto.EncryptStream(key, bs, &enc, bytes.NewReader(data))
+	require.NoError(t, err)
+	require.EqualValues(t, len(data), n)
+	return enc.Bytes()
+}
+
+func decryptStream(key [32]byte, bs int, enc []byte) ([]byte, error) {
+	var dec bytes.Buffer
+	_, err := crypto.DecryptStream(key, bs, &dec, bytes.NewReader(enc))
+	return dec.Bytes(), err
+}
+
+func TestStream(t *testing.T) {
+	key := newKey(t)
+	const bs = 64
+	for _, size := range []int{0, 1, 63, 64, 65, 128, 1000, 4096 + 17} {
+		data := make([]byte, size)
+		rand.Read(data)
+		enc := encryptStream(t, key, bs, data)
+
+		// a header, then one block per bs bytes; an empty stream still
+		// has its (empty) last block
+		blocks := max(1, (size+bs-1)/bs)
+		require.Equal(t, crypto.StreamHeaderSize+size+blocks*crypto.StreamOverhead, len(enc), "size %d", size)
+
+		got, err := decryptStream(key, bs, enc)
+		require.NoError(t, err, "size %d", size)
+		require.True(t, bytes.Equal(data, got), "size %d", size)
+
+		// short reads don't change the framing
+		var dec bytes.Buffer
+		_, err = crypto.DecryptStream(key, bs, &dec, iotest.OneByteReader(bytes.NewReader(enc)))
 		require.NoError(t, err)
-
-		_, err = crypto.Decrypt(wrongKey, ciphertext)
-		assert.Equal(t, crypto.ErrDecryptMsg, err)
-	})
-}
-
-func TestEncryptStreamWithDifferentBlockSizes(t *testing.T) {
-	t.Parallel()
-
-	var key [32]byte
-	_, err := io.ReadFull(rand.Reader, key[:])
-	require.NoError(t, err)
-
-	plaintext := []byte("hello world from encryption stream test with various block sizes")
-
-	blockSizes := []int{1, 5, 10, 32, 64, 100}
-
-	for _, blockSize := range blockSizes {
-		t.Run(fmt.Sprintf("blockSize_%d", blockSize), func(t *testing.T) {
-			plaintextReader := bytes.NewReader(plaintext)
-			var encrypted bytes.Buffer
-
-			total, err := crypto.EncryptStream(key, blockSize, &encrypted, plaintextReader)
-			require.NoError(t, err)
-			assert.Equal(t, int64(len(plaintext)), total)
-
-			var decryptedBuffer bytes.Buffer
-			_, err = crypto.DecryptStream(key, blockSize, &decryptedBuffer, &encrypted)
-			require.NoError(t, err)
-			assert.Equal(t, plaintext, decryptedBuffer.Bytes())
-		})
+		require.True(t, bytes.Equal(data, dec.Bytes()))
+		var enc2 bytes.Buffer
+		_, err = crypto.EncryptStream(key, bs, &enc2, iotest.HalfReader(bytes.NewReader(data)))
+		require.NoError(t, err)
+		require.Equal(t, len(enc), enc2.Len())
 	}
 }
 
-func TestEncryptStreamEmptyInput(t *testing.T) {
-	t.Parallel()
+// A stream can't be reordered, cut short, spliced with another, or read
+// with the wrong key or block size.
+func TestStreamTampering(t *testing.T) {
+	key := newKey(t)
+	const bs = 16
+	block := bs + crypto.StreamOverhead
+	data := bytes.Repeat([]byte("0123456789abcdef"), 4) // four full blocks
+	enc := encryptStream(t, key, bs, data)
+	body := enc[crypto.StreamHeaderSize:]
+	require.Len(t, body, 4*block)
 
-	var key [32]byte
-	_, err := io.ReadFull(rand.Reader, key[:])
-	require.NoError(t, err)
+	swapped := append([]byte{}, enc...)
+	b := swapped[crypto.StreamHeaderSize:]
+	tmp := append([]byte{}, b[:block]...)
+	copy(b[:block], b[block:2*block])
+	copy(b[block:2*block], tmp)
+	_, err := decryptStream(key, bs, swapped)
+	require.ErrorIs(t, err, crypto.ErrDecryptMsg, "reordered")
 
-	plaintextReader := bytes.NewReader([]byte{})
-	var encrypted bytes.Buffer
+	_, err = decryptStream(key, bs, enc[:len(enc)-block])
+	require.ErrorIs(t, err, crypto.ErrDecryptMsg, "the last block dropped")
+	_, err = decryptStream(key, bs, enc[:len(enc)-5])
+	require.ErrorIs(t, err, crypto.ErrDecryptMsg, "cut inside the last block")
+	_, err = decryptStream(key, bs, enc[:crypto.StreamHeaderSize])
+	require.ErrorIs(t, err, crypto.ErrTruncated, "the header alone")
+	_, err = decryptStream(key, bs, enc[:10])
+	require.ErrorIs(t, err, crypto.ErrTruncated, "less than a header")
 
-	total, err := crypto.EncryptStream(key, 10, &encrypted, plaintextReader)
-	require.NoError(t, err)
-	assert.Equal(t, int64(0), total)
-	assert.Equal(t, 0, encrypted.Len())
+	other := encryptStream(t, key, bs, data)
+	spliced := append(append([]byte{}, enc[:crypto.StreamHeaderSize+block]...), other[crypto.StreamHeaderSize+block:]...)
+	_, err = decryptStream(key, bs, spliced)
+	require.ErrorIs(t, err, crypto.ErrDecryptMsg, "blocks from another stream")
 
-	var decryptedBuffer bytes.Buffer
-	total, err = crypto.DecryptStream(key, 10, &decryptedBuffer, &encrypted)
-	require.NoError(t, err)
-	assert.Equal(t, int64(0), total)
-	assert.Equal(t, 0, decryptedBuffer.Len())
+	_, err = decryptStream(key, bs, append(append([]byte{}, enc...), enc[crypto.StreamHeaderSize:crypto.StreamHeaderSize+block]...))
+	require.ErrorIs(t, err, crypto.ErrDecryptMsg, "a block appended after the last")
+
+	_, err = decryptStream(newKey(t), bs, enc)
+	require.ErrorIs(t, err, crypto.ErrDecryptMsg, "the wrong key")
+	_, err = decryptStream(key, 32, enc)
+	require.ErrorIs(t, err, crypto.ErrDecryptMsg, "the wrong block size")
+
+	_, err = crypto.EncryptStream(key, 0, io.Discard, bytes.NewReader(data))
+	require.Error(t, err)
 }
 
-func TestEncryptStreamLargeData(t *testing.T) {
-	t.Parallel()
+type failingReader struct{ after int }
 
-	var key [32]byte
-	_, err := io.ReadFull(rand.Reader, key[:])
-	require.NoError(t, err)
-
-	// Test with 100KB of data
-	plaintext := make([]byte, 100*1024)
-	_, err = io.ReadFull(rand.Reader, plaintext)
-	require.NoError(t, err)
-
-	plaintextReader := bytes.NewReader(plaintext)
-	var encrypted bytes.Buffer
-
-	total, err := crypto.EncryptStream(key, 1024, &encrypted, plaintextReader)
-	require.NoError(t, err)
-	assert.Equal(t, int64(len(plaintext)), total)
-
-	var decryptedBuffer bytes.Buffer
-	_, err = crypto.DecryptStream(key, 1024, &decryptedBuffer, &encrypted)
-	require.NoError(t, err)
-	assert.Equal(t, plaintext, decryptedBuffer.Bytes())
-}
-
-func TestEncryptStreamReadError(t *testing.T) {
-	t.Parallel()
-
-	var key [32]byte
-	_, err := io.ReadFull(rand.Reader, key[:])
-	require.NoError(t, err)
-
-	// Create a reader that will return an error
-	errorReader := &erroringReader{maxReads: 2}
-	var encrypted bytes.Buffer
-
-	_, err = crypto.EncryptStream(key, 10, &encrypted, errorReader)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "forced error")
-}
-
-func TestDecryptStreamCorruptedData(t *testing.T) {
-	t.Parallel()
-
-	var key [32]byte
-	_, err := io.ReadFull(rand.Reader, key[:])
-	require.NoError(t, err)
-
-	// Create some encrypted data first
-	plaintext := []byte("hello world")
-	plaintextReader := bytes.NewReader(plaintext)
-	var encrypted bytes.Buffer
-
-	_, err = crypto.EncryptStream(key, 5, &encrypted, plaintextReader)
-	require.NoError(t, err)
-
-	// Corrupt the encrypted data
-	encryptedBytes := encrypted.Bytes()
-	if len(encryptedBytes) > 0 {
-		encryptedBytes[len(encryptedBytes)-1] ^= 0xFF
+func (f *failingReader) Read(p []byte) (int, error) {
+	if f.after <= 0 {
+		return 0, errors.New("disk on fire")
 	}
-
-	corruptedReader := bytes.NewReader(encryptedBytes)
-	var decryptedBuffer bytes.Buffer
-
-	_, err = crypto.DecryptStream(key, 5, &decryptedBuffer, corruptedReader)
-	assert.Error(t, err)
+	n := min(len(p), f.after)
+	f.after -= n
+	return n, nil
 }
 
-// Helper type for testing read errors
-type erroringReader struct {
-	reads    int
-	maxReads int
-}
-
-func (e *erroringReader) Read(p []byte) (n int, err error) {
-	if e.reads >= e.maxReads {
-		return 0, errors.New("forced error")
-	}
-	e.reads++
-
-	// Return some data for the first few reads
-	if len(p) > 0 {
-		p[0] = byte(e.reads)
-		return 1, nil
-	}
-	return 0, nil
+func TestStreamReadError(t *testing.T) {
+	_, err := crypto.EncryptStream(newKey(t), 64, io.Discard, &failingReader{after: 100})
+	require.ErrorContains(t, err, "disk on fire")
 }

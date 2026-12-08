@@ -1,6 +1,6 @@
 module ella.to/crypto
 
-go 1.25.0
+go 1.27.0
 
 require (
 	ella.to/hash v0.0.3
