@@ -159,6 +159,31 @@ ok := crypto.CheckPasswordHash(hashed, "my-password", crypto.WithSalt(userID), c
 hashed, err := crypto.HashPassword("my-password", crypto.WithCost(4)) // more passes; never fewer than 3
 ```
 
+## Building blocks
+
+What `PrivateKey` and `PublicKey` are made of, for a program with its own
+key schedule and wire format, which must stay what it is byte for byte
+(v0.1.1). Start fresh with the API above instead: it makes these choices
+for you.
+
+```go
+sk, err := crypto.NewSigningKey(seed)                      // ML-DSA-87 from a 32-byte seed
+sig, err := sk.SignContext(data, "login")                  // an ML-DSA context: a purpose
+err = crypto.VerifyContext(sk.PublicKey(), data, sig, "login") // fails for any other context
+
+dk, err := crypto.NewDecapsulationKey(seed)                // ML-KEM-1024 from a 64-byte seed
+secret, ct, err := crypto.EncapsulateSecret(dk.EncapsulationKey())
+secret, err = dk.DecapsulateSecret(ct)                     // ML-KEM's own shared secret, underived
+
+key, err := crypto.HKDF(secret, salt, "purpose", 32)       // HKDF-SHA-512, with a salt
+mac := crypto.MAC(key, part1, part2)                       // HMAC-SHA-512 of the parts, as they are
+k := crypto.Argon2idKey(password, salt, 3, 64*1024, 4, 32) // Argon2id's raw key, your cost
+```
+
+`CheckSigningPublicKey` and `CheckEncapsulationKey` reject bytes that
+aren't keys. Each gives exactly what Go's `crypto/mldsa`, `crypto/mlkem`,
+`crypto/hkdf`, `crypto/hmac` and `x/crypto/argon2` give.
+
 ## Changes from v0.0.x
 
 | v0.0.x | v0.1.0 |
